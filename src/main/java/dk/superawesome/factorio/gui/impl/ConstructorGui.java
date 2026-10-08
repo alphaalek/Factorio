@@ -14,6 +14,7 @@ import org.bukkit.inventory.*;
 
 import java.util.*;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.logging.Level;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
@@ -219,7 +220,7 @@ public class ConstructorGui extends MechanicGui<ConstructorGui, Constructor> {
             return true;
         }
 
-        if (CRAFTING_SLOTS.containsAll(event.getRawSlots())) {
+        if (new HashSet<>(CRAFTING_SLOTS).containsAll(event.getRawSlots())) {
             getMechanic().getTickThrottle().throttle();
             Bukkit.getScheduler().runTask(Factorio.get(), this::updateCrafting);
             return false;
@@ -233,7 +234,7 @@ public class ConstructorGui extends MechanicGui<ConstructorGui, Constructor> {
         int moveRight = 0;
         int moveDown = 0;
 
-        int initial = CRAFTING_SLOTS.get(0);
+        int initial = CRAFTING_SLOTS.getFirst();
         for (;;) {
             int slot = initial + moveRight + moveDown * 9;
 
@@ -287,7 +288,7 @@ public class ConstructorGui extends MechanicGui<ConstructorGui, Constructor> {
 
     private List<ItemStack> getOffer(int from) {
         List<ItemStack> items = new ArrayList<>();
-        int diff = from - CRAFTING_SLOTS.get(0);
+        int diff = from - CRAFTING_SLOTS.getFirst();
         for (int i : CRAFTING_SLOTS) {
             int slot = i + diff;
             items.add(CRAFTING_SLOTS.contains(slot) ? Optional.ofNullable(getInventory().getItem(slot)).map(ItemStack::clone).orElse(null) : null);
@@ -308,7 +309,7 @@ public class ConstructorGui extends MechanicGui<ConstructorGui, Constructor> {
         this.craft = null;
 
         // check if the crafting grid contains any items, if we find any, search for a recipe matching the items
-        if (getOffer(CRAFTING_SLOTS.get(0)).stream().anyMatch(Objects::nonNull)) {
+        if (getOffer(CRAFTING_SLOTS.getFirst()).stream().anyMatch(Objects::nonNull)) {
             searchRecipe();
         }
 
@@ -324,97 +325,138 @@ public class ConstructorGui extends MechanicGui<ConstructorGui, Constructor> {
         getMechanic().makeNewState();
     }
 
+    /**
+     * Flattens a shaped recipe into a 3x3 grid aligned with {@link #getUpperCorner()}, stripping
+     * leading blank rows and columns so a pattern like " DD" can still match.
+     */
+    private static List<RecipeChoice> getShapedChoices(ShapedRecipe shaped) {
+        String[] shape = shaped.getShape();
+        Map<Character, RecipeChoice> choiceMap = shaped.getChoiceMap();
+
+        int firstRow = 0;
+        while (firstRow < shape.length && shape[firstRow].isBlank()) {
+            firstRow++;
+        }
+
+        int firstColumn = 0;
+        while (firstColumn < GRID_WIDTH && isColumnBlank(shape, firstRow, firstColumn)) {
+            firstColumn++;
+        }
+
+        List<RecipeChoice> choices = new ArrayList<>(Collections.nCopies(GRID_WIDTH * GRID_HEIGHT, null));
+        for (int row = firstRow; row < shape.length; row++) {
+            String line = shape[row];
+            for (int column = firstColumn; column < Math.min(line.length(), GRID_WIDTH); column++) {
+                choices.set((row - firstRow) * GRID_WIDTH + (column - firstColumn), choiceMap.get(line.charAt(column)));
+            }
+        }
+
+        return choices;
+    }
+
+    private static boolean isColumnBlank(String[] shape, int fromRow, int column) {
+        for (int row = fromRow; row < shape.length; row++) {
+            if (column < shape[row].length() && shape[row].charAt(column) != ' ') {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
     private void searchRecipeIn(Iterator<Recipe> recipeIterator) {
         while (recipeIterator.hasNext()) {
             Recipe recipe = recipeIterator.next();
 
             // only check for crafting recipes
-            if (recipe instanceof CraftingRecipe) {
+            if (!(recipe instanceof CraftingRecipe)) {
+                continue;
+            }
 
-                boolean match = false;
-
-                // check for shaped recipe
-                // this means the recipe has a specific shape which needs to be inserted into the grid
-                if (recipe instanceof ShapedRecipe shaped) {
-                    // get the ingredients matrix required for this recipe
-                    List<RecipeChoice> choices = Arrays.stream(shaped.getShape())
-                            .map(r -> new StringBuilder()
-                                    .append(r)
-                                    .append(new String(new char[3 - r.length()])
-                                            .replaceAll("\0", " "))
-                            )
-                            .flatMap(r -> r.chars().mapToObj(c -> (char) c))
-                            .map(c -> shaped.getChoiceMap().get(c))
-                            .collect(Collectors.toList());
-
-                    List<ItemStack> offer = getOffer();
-
-                    // check if the ingredients for the recipe matches the items in the crafting grid
-                    for (int i = 0; i < choices.size(); i++) {
-                        ItemStack at = offer.get(i);
-                        RecipeChoice req = choices.get(i);
-
-                        if (req == null && at != null) {
-                            break;
-                        }
-                        if (req != null && (at == null || !req.test(at))) {
-                            break;
-                        }
-
-                        offer.set(i, null);
-                        choices.set(i, null);
-                    }
-
-                    // notify a match success if all items matched
-                    if (choices.stream().allMatch(Objects::isNull)
-                            && offer.stream().allMatch(Objects::isNull)) {
-                        match = true;
-                    }
-                }
-
-                // check for shapeless recipe
-                // this means that the recipe doesn't care what order and position the ingredients are inserted into the grid
-                if (recipe instanceof ShapelessRecipe shapeless) {
-                    List<RecipeChoice> choices = shapeless.getChoiceList();
-                    List<ItemStack> offer = getOffer(CRAFTING_SLOTS.get(0)).stream()
-                            .filter(Objects::nonNull)
-                            .collect(Collectors.toList()); // can't use Stream#toList because that returns an immutable list
-
-                    // loop through all items and check if they match
-                    Iterator<ItemStack> offerIterator = offer.iterator();
-                    while (offerIterator.hasNext()) {
-                        ItemStack at = offerIterator.next();
-
-                        Iterator<RecipeChoice> choiceIterator = choices.iterator();
-                        while (choiceIterator.hasNext()) {
-                            RecipeChoice choice = choiceIterator.next();
-
-                            if (choice.test(at)) {
-                                choiceIterator.remove();
-                                offerIterator.remove();
-                                break;
-                            }
-                        }
-
-                        // if either we have checked all the ingredients or items in the crafting grid, we will break the search
-                        if (offer.isEmpty() || choices.isEmpty()) {
-                            break;
-                        }
-                    }
-
-                    // notify a match success if no required ingredients are left and no more items are inserted into
-                    // the grid than what is needed in the recipe
-                    if (offer.isEmpty() && choices.isEmpty()) {
-                        match = true;
-                    }
-                }
-
-                if (match) {
+            try {
+                if (matchesCraftingGrid(recipe)) {
                     this.craft = recipe.getResult();
                     break;
                 }
+            } catch (Exception ex) {
+                // one broken recipe from any plugin must not break the whole search
+                Bukkit.getLogger().log(Level.WARNING, "Failed to check crafting recipe of type " + recipe.getClass().getName(), ex);
             }
         }
+    }
+
+    private boolean matchesCraftingGrid(Recipe recipe) {
+        boolean match = false;
+
+        // check for shaped recipe
+        // this means the recipe has a specific shape which needs to be inserted into the grid
+        if (recipe instanceof ShapedRecipe shaped) {
+            // get the ingredients matrix required for this recipe
+            List<RecipeChoice> choices = getShapedChoices(shaped);
+
+            List<ItemStack> offer = getOffer();
+
+            // check if the ingredients for the recipe matches the items in the crafting grid
+            for (int i = 0; i < choices.size(); i++) {
+                ItemStack at = offer.get(i);
+                RecipeChoice req = choices.get(i);
+
+                if (req == null && at != null) {
+                    break;
+                }
+                if (req != null && (at == null || !req.test(at))) {
+                    break;
+                }
+
+                offer.set(i, null);
+                choices.set(i, null);
+            }
+
+            // notify a match success if all items matched
+            if (choices.stream().allMatch(Objects::isNull)
+                    && offer.stream().allMatch(Objects::isNull)) {
+                match = true;
+            }
+        }
+
+        // check for shapeless recipe
+        // this means that the recipe doesn't care what order and position the ingredients are inserted into the grid
+        if (recipe instanceof ShapelessRecipe shapeless) {
+            List<RecipeChoice> choices = shapeless.getChoiceList();
+            List<ItemStack> offer = getOffer(CRAFTING_SLOTS.getFirst()).stream()
+                    .filter(Objects::nonNull)
+                    .collect(Collectors.toList()); // can't use Stream#toList because that returns an immutable list
+
+            // loop through all items and check if they match
+            Iterator<ItemStack> offerIterator = offer.iterator();
+            while (offerIterator.hasNext()) {
+                ItemStack at = offerIterator.next();
+
+                Iterator<RecipeChoice> choiceIterator = choices.iterator();
+                while (choiceIterator.hasNext()) {
+                    RecipeChoice choice = choiceIterator.next();
+
+                    if (choice.test(at)) {
+                        choiceIterator.remove();
+                        offerIterator.remove();
+                        break;
+                    }
+                }
+
+                // if either we have checked all the ingredients or items in the crafting grid, we will break the search
+                if (offer.isEmpty() || choices.isEmpty()) {
+                    break;
+                }
+            }
+
+            // notify a match success if no required ingredients are left and no more items are inserted into
+            // the grid than what is needed in the recipe
+            if (offer.isEmpty() && choices.isEmpty()) {
+                match = true;
+            }
+        }
+
+        return match;
     }
 
     private void searchRecipe() {
