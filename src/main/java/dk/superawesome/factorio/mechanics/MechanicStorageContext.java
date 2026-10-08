@@ -34,9 +34,19 @@ public class MechanicStorageContext {
             }
         }
 
+        /**
+         * Context for a mechanic that is not written to storage yet. The caller must persist the
+         * mechanic through {@link #create} once it exists, otherwise the row is never stored.
+         */
+        public MechanicStorageContext prepare(Location loc, BlockFace rot, String type, UUID owner) {
+            return controller.prepare(loc, rot, type, owner);
+        }
+
         public MechanicStorageContext create(Location loc, BlockFace rot, String type, UUID owner) throws StorageException {
             try {
                 return controller.create(loc, rot, type, owner);
+            } catch (StorageException ex) {
+                throw ex;
             } catch (SQLException | IOException ex) {
                 throw new StorageException(ex);
             }
@@ -89,7 +99,7 @@ public class MechanicStorageContext {
         return this.controller.exists(this.loc);
     }
 
-    public void move(Location loc, BlockFace rot) throws SQLException {
+    public void move(Location loc, BlockFace rot) throws SQLException, StorageException {
         this.controller.move(this.loc, loc, rot);
         this.loc = loc;
     }

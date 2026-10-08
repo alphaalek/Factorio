@@ -116,7 +116,12 @@ public abstract class AbstractMechanic<M extends Mechanic<M>> implements Mechani
         try {
             this.context.move(loc, rot);
         } catch (Exception ex) {
-            Factorio.get().getLogger().log(Level.SEVERE, "Failed to move mechanic " + this + ", " + getLocation(), ex);
+            // stay where we were if the move failed
+            this.loc = prevLoc;
+            this.rot = prevRot;
+
+            Factorio.get().getLogger().log(Level.SEVERE, "Failed to move mechanic " + this + ", " + Types.LOCATION.convert(prevLoc), ex);
+            throw new IllegalStateException("Failed to move mechanic " + this + " to " + Types.LOCATION.convert(loc), ex);
         }
 
         Sign prevSign = (Sign) signBlock.getState();

@@ -13,6 +13,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.SQLIntegrityConstraintViolationException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
@@ -39,7 +40,8 @@ public class MechanicController {
                 "level INT DEFAULT 1, " +
                 "xp DOUBLE(16, 2) DEFAULT 0, " +
                 "management TEXT, " +
-                "data TEXT)");
+                "data TEXT, " +
+                "UNIQUE KEY uq_mechanics_location (location))");
 
         Query createDefaultMembers = new Query(
                 "CREATE TABLE IF NOT EXISTS mechanics_defaultMembers (" +
@@ -64,6 +66,12 @@ public class MechanicController {
         }
     }
 
+    private static boolean isConflict(SQLException ex) {
+        // 23xxx = integrity constraint violation
+        return ex instanceof SQLIntegrityConstraintViolationException
+                || ex.getSQLState() != null && ex.getSQLState().startsWith("23");
+    }
+
     public void close() throws SQLException {
         this.connection.getConnection().close();
     }
@@ -84,7 +92,9 @@ public class MechanicController {
         Query query = new Query(
                 "SELECT level, xp, management, data " +
                 "FROM mechanics " +
-                "WHERE location = ?")
+                "WHERE location = ? " +
+                "ORDER BY id DESC " +
+                "LIMIT 1")
                 .add(Types.LOCATION.convert(loc));
 
         return query.executeQueryCall(this.connection, r ->
@@ -163,16 +173,28 @@ public class MechanicController {
         query.executeUpdate(this.connection);
     }
 
-    public void move(Location from, Location to, BlockFace rot) throws SQLException {
+    public void move(Location from, Location to, BlockFace rot) throws SQLException, StorageException {
+        String fromLoc = Types.LOCATION.convert(from);
+        String toLoc = Types.LOCATION.convert(to);
+
         Query query = new Query(
                 "UPDATE mechanics " +
                 "SET location = ?, rotation = ? " +
                 "WHERE location = ?")
-                .add(Types.LOCATION.convert(to))
+                .add(toLoc)
                 .add(rot.name())
-                .add(Types.LOCATION.convert(from));
+                .add(fromLoc);
 
-        query.executeUpdate(this.connection);
+        try {
+            query.executeUpdate(this.connection);
+        } catch (SQLException ex) {
+            if (isConflict(ex)) {
+                // already occupied
+                throw new StorageConflictException(ex);
+            }
+
+            throw ex;
+        }
     }
 
     public boolean deleteAt(Location location) throws SQLException {
@@ -188,10 +210,20 @@ public class MechanicController {
         return new MechanicStorageContext(this, loc, null);
     }
 
-    public MechanicStorageContext create(Location loc, BlockFace rot, String type, UUID owner) throws SQLException, IOException {
-        deleteAt(loc);
+    /** Context for a mechanic that has not been written to storage yet. */
+    public MechanicStorageContext prepare(Location loc, BlockFace rot, String type, UUID owner) {
+        return new MechanicStorageContext(this, loc, new Management(owner));
+    }
 
-        Management management = new Management(owner);
+    public MechanicStorageContext create(Location loc, BlockFace rot, String type, UUID owner) throws SQLException, IOException, StorageException {
+        MechanicStorageContext context = prepare(loc, rot, type, owner);
+
+        // required: the insert below would fail on the unique location, and it reclaims orphan rows
+        if (deleteAt(loc)) {
+            Factorio.get().getLogger().warning("Overwrote existing mechanic data at " + Types.LOCATION.convert(loc));
+        }
+
+        Management management = context.getFallbackManagement();
 
         Query query = new Query(
                 "INSERT INTO mechanics (type, location, rotation, management) " +
@@ -200,9 +232,19 @@ public class MechanicController {
                 .add(Types.LOCATION.convert(loc))
                 .add(rot.name())
                 .add(MechanicStorageContext.encode(this.managementSerializer.serialize(management)));
-        query.execute(this.connection);
 
-        return new MechanicStorageContext(this, loc, management);
+        try {
+            query.execute(this.connection);
+        } catch (SQLException ex) {
+            if (isConflict(ex)) {
+                // already occupied
+                throw new StorageConflictException(ex);
+            }
+
+            throw ex;
+        }
+
+        return context;
     }
 
     public boolean exists(Location loc) throws SQLException {

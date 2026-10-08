@@ -5,6 +5,7 @@ import dk.superawesome.factorio.Factorio;
 import dk.superawesome.factorio.api.events.*;
 import dk.superawesome.factorio.building.Building;
 import dk.superawesome.factorio.building.Buildings;
+import dk.superawesome.factorio.mechanics.db.StorageConflictException;
 import dk.superawesome.factorio.mechanics.db.StorageException;
 import dk.superawesome.factorio.mechanics.routes.Routes;
 import dk.superawesome.factorio.mechanics.routes.events.pipe.PipePutEvent;
@@ -67,42 +68,124 @@ public class MechanicManager implements Listener {
 
     public void loadMechanics(Chunk chunk) {
         for (BlockState state : chunk.getTileEntities()) {
-            BlockVector vec = BlockUtil.getVec(state.getLocation());
-            if (!mechanics.containsKey(vec) && !loadingMechanics.containsKey(vec)
-                    && state instanceof Sign sign
-                    && (Tag.WALL_SIGNS.isTagged(state.getType()) || Tag.STANDING_SIGNS.isTagged(state.getType()))) {
+            if (!(state instanceof Sign sign)
+                    || !(Tag.WALL_SIGNS.isTagged(state.getType()) || Tag.STANDING_SIGNS.isTagged(state.getType()))) {
+                continue;
+            }
 
-                Optional<MechanicProfile<?>> profile = getProfileFrom(sign);
-                if (profile.isPresent()) {
-                    // add this profile to loading mechanics
-                    Building building = profile.get().getBuilding(Tag.WALL_SIGNS.isTagged(state.getType()));
-                    List<Location> locations = Buildings.getLocations(building, getBlockOn(sign).getLocation(), BlockUtil.getFacing(state.getBlock()));
-                    for (Location loc : locations) {
-                        loadingMechanics.put(BlockUtil.getVec(loc), profile.get());
+            // reading the profile rewrites the sign
+            if (isClaimed(Collections.singletonList(state.getLocation()), null)) {
+                continue;
+            }
+
+            Optional<MechanicProfile<?>> profile = getProfileFrom(sign);
+            Block on = profile.isPresent() ? getBlockOn(sign) : null;
+            if (profile.isEmpty() || on == null) {
+                continue;
+            }
+
+            Building building = profile.get().getBuilding(Tag.WALL_SIGNS.isTagged(state.getType()));
+            List<Location> locations = Buildings.getLocations(building, on.getLocation(), BlockUtil.getFacing(state.getBlock()));
+
+            // skip signs of a mechanic that is already loaded or loading
+            if (isClaimed(locations, null)) {
+                continue;
+            }
+
+            // add this profile to loading mechanics
+            for (Location loc : locations) {
+                loadingMechanics.put(BlockUtil.getVec(loc), profile.get());
+            }
+
+            // blocks are already reserved above, so skip the claim check inside
+            loadMechanic(sign, false, failure -> {
+                // duplicates clean up after themselves
+                if (failure != null && !isConflict(failure)) {
+                    // unable to load mechanic properly due to corrupt data
+                    state.getBlock().setType(Material.AIR);
+
+                    Mechanic<?> mechanic = getMechanicAt(state.getLocation());
+                    if (mechanic != null) {
+                        deleteMechanic(mechanic);
                     }
-
-                    // load this mechanic
-                    loadMechanic(sign, loaded -> {
-                        if (!loaded) {
-                            // unable to load mechanic properly due to corrupt data
-                            state.getBlock().setType(Material.AIR);
-
-                            Mechanic<?> mechanic = getMechanicAt(state.getLocation());
-                            if (mechanic != null) {
-                                deleteMechanic(mechanic);
-                            }
-                        }
-
-                        Routes.removeNearbyRoutes(state.getBlock());
-
-                        // remove from loading mechanics
-                        for (Location loc : locations) {
-                            loadingMechanics.remove(BlockUtil.getVec(loc));
-                        }
-                    });
                 }
+
+                Routes.removeNearbyRoutes(state.getBlock());
+
+                // remove from loading mechanics
+                for (Location loc : locations) {
+                    loadingMechanics.remove(BlockUtil.getVec(loc));
+                }
+            });
+        }
+    }
+
+    /**
+     * Checks whether any of the blocks is already taken by a loaded mechanic or reserved by a
+     * loading one, ignoring {@code ignore}.
+     */
+    private boolean isClaimed(Collection<Location> locations, Mechanic<?> ignore) {
+        for (Location loc : locations) {
+            BlockVector vec = BlockUtil.getVec(loc);
+
+            Mechanic<?> mechanic = this.mechanics.get(vec);
+            if (mechanic != null && mechanic != ignore) {
+                return true;
+            }
+
+            if (this.loadingMechanics.containsKey(vec)) {
+                return true;
             }
         }
+
+        return false;
+    }
+
+    /**
+     * Registers the blocks of a mechanic, or returns false without claiming anything if another
+     * mechanic already owns one of them.
+     */
+    private boolean claim(Mechanic<?> mechanic) {
+        List<Location> locations = Buildings.getLocations(mechanic);
+        for (Location part : locations) {
+            Mechanic<?> existing = this.mechanics.get(BlockUtil.getVec(part));
+            if (existing != null && existing != mechanic) {
+                return false;
+            }
+        }
+
+        for (Location part : locations) {
+            this.mechanics.put(BlockUtil.getVec(part), mechanic);
+        }
+
+        return true;
+    }
+
+    /** Drops a mechanic that lost its blocks, removing only its stored data. */
+    private void discardDuplicate(Mechanic<?> mechanic) {
+        Location loc = mechanic.getLocation();
+        Factorio.get().getLogger().log(Level.SEVERE, "Removing duplicate mechanic " + mechanic + " at " + Types.LOCATION.convert(loc)
+                + ", another mechanic already occupies its blocks");
+
+        unregister(mechanic);
+
+        LOADING_THREAD.submit(() -> {
+            try {
+                Factorio.get().getContextProvider().deleteAt(loc);
+            } catch (StorageException ex) {
+                Factorio.get().getLogger().log(Level.SEVERE, "Failed to remove duplicate mechanic at " + Types.LOCATION.convert(loc), ex);
+            }
+        });
+    }
+
+    private static boolean isConflict(Throwable throwable) {
+        for (Throwable current = throwable; current != null; current = current.getCause()) {
+            if (current instanceof StorageConflictException) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     public void handleThinking() {
@@ -117,7 +200,7 @@ public class MechanicManager implements Listener {
         return mechanics.values();
     }
 
-    public void load(MechanicProfile<?> profile, Query.CheckedSupplier<MechanicStorageContext, StorageException> contextSupplier, Location loc, BlockFace rotation, boolean hasWallSign, boolean isBuild, Consumer<Mechanic<?>> callback) {
+    public void load(MechanicProfile<?> profile, Query.CheckedSupplier<MechanicStorageContext, StorageException> contextSupplier, Location loc, BlockFace rotation, boolean hasWallSign, boolean isBuild, BiConsumer<Mechanic<?>, Throwable> callback) {
         this.pendingLoads.incrementAndGet();
         LOADING_THREAD.submit(() -> {
             try {
@@ -128,13 +211,17 @@ public class MechanicManager implements Listener {
                         this.thinkingMechanics.add(tm);
                     }
 
-                    for (Location part : Buildings.getLocations(mechanic)) {
-                        this.mechanics.put(BlockUtil.getVec(part), mechanic);
+                    if (!claim(mechanic)) {
+                        // duplicate
+                        discardDuplicate(mechanic);
+                        callback.accept(null, new StorageConflictException(new SQLException("Blocks already claimed at " + Types.LOCATION.convert(loc))));
+                        onLoadCompleted(null);
+                        return;
                     }
 
                     Bukkit.getPluginManager().registerEvents(mechanic, Factorio.get());
 
-                    callback.accept(mechanic);
+                    callback.accept(mechanic, null);
                     onLoadCompleted(mechanic);
                 });
             } catch (Exception ex) {
@@ -143,7 +230,7 @@ public class MechanicManager implements Listener {
                 // always finish the callback chain on the main thread, so loading
                 // mechanics are cleaned up and the load can be retried later
                 Bukkit.getScheduler().runTask(Factorio.get(), () -> {
-                    callback.accept(null);
+                    callback.accept(null, ex);
                     onLoadCompleted(null);
                 });
             }
@@ -177,7 +264,8 @@ public class MechanicManager implements Listener {
 
     public void unregister(Mechanic<?> mechanic) {
         for (Location loc : Buildings.getLocations(mechanic)) {
-            this.mechanics.remove(BlockUtil.getVec(loc));
+            // only release blocks this mechanic owns
+            this.mechanics.remove(BlockUtil.getVec(loc), mechanic);
         }
 
         if (mechanic instanceof ThinkingMechanic) {
@@ -324,6 +412,13 @@ public class MechanicManager implements Listener {
             return false;
         }
 
+        // must not overlap another mechanic, including a loading one
+        if (isClaimed(Buildings.getLocations(mechanic.getBuilding(), to, rot), mechanic)) {
+            player.playSound(player.getLocation(), Sound.ENTITY_VILLAGER_NO, 0.5f, 1f);
+            player.sendMessage("§cDer er allerede en maskine der!");
+            return false;
+        }
+
         // check for WorldGuard access
         if (Bukkit.getPluginManager().getPlugin("WorldGuard") != null) {
             for (Location loc : Buildings.getLocations(mechanic.getBuilding(), to, rot)) {
@@ -343,11 +438,25 @@ public class MechanicManager implements Listener {
 
         Routes.removeNearbyRoutes(mechanic.getLocation().getBlock());
 
-        for (Location loc : Buildings.getLocations(mechanic)) {
-            this.mechanics.remove(BlockUtil.getVec(loc));
+        List<Location> previous = Buildings.getLocations(mechanic);
+        for (Location loc : previous) {
+            this.mechanics.remove(BlockUtil.getVec(loc), mechanic);
         }
 
-        mechanic.move(to, rot, sign);
+        try {
+            mechanic.move(to, rot, sign);
+        } catch (RuntimeException ex) {
+            // it kept its old location, so put it back
+            for (Location loc : previous) {
+                this.mechanics.put(BlockUtil.getVec(loc), mechanic);
+            }
+
+            Factorio.get().getLogger().log(Level.SEVERE, "Failed to move mechanic " + mechanic + " to " + Types.LOCATION.convert(to), ex);
+            player.playSound(player.getLocation(), Sound.ENTITY_VILLAGER_NO, 0.5f, 1f);
+            player.sendMessage("§cDer opstod en fejl ved flytning af maskinen!");
+            return false;
+        }
+
         mechanic.onBlocksLoaded(player);
 
         for (Location loc : Buildings.getLocations(mechanic)) {
@@ -391,24 +500,30 @@ public class MechanicManager implements Listener {
 
         // Check all block locations of the new mechanic for overlap with existing mechanics
         Building building = profile.get().getBuilding(Tag.WALL_SIGNS.isTagged(sign.getType()));
-        for (Location loc : Buildings.getLocations(building, on.getLocation(), rotation)) {
-            Mechanic<?> existing = getMechanicAt(loc);
-            if (existing != null) {
-                callback.accept(MechanicBuildResponse.ALREADY_EXISTS);
-                return;
-            }
+        List<Location> locations = Buildings.getLocations(building, on.getLocation(), rotation);
+        if (isClaimed(locations, null)) {
+            callback.accept(MechanicBuildResponse.ALREADY_EXISTS);
+            return;
         }
 
-        Query.CheckedSupplier<MechanicStorageContext, StorageException> context = () -> {
-            // delete any previous mechanics on this location
-            contextProvider.deleteAt(on.getLocation());
+        // the mechanic writes its own row when constructed, so only prepare the context here
+        Query.CheckedSupplier<MechanicStorageContext, StorageException> context = () ->
+                contextProvider.prepare(on.getLocation(), rotation, profile.get().getName(), owner.getUniqueId());
 
-            // create context for this mechanic
-            return contextProvider.create(on.getLocation(), rotation, profile.get().getName(), owner.getUniqueId());
-        };
-        loadMechanicFromSign(profile.get(), context, sign, on, rotation, true, mechanic -> {
+        // reserve while creating, so a second build is rejected first
+        for (Location loc : locations) {
+            this.loadingMechanics.put(BlockUtil.getVec(loc), profile.get());
+        }
+
+        loadMechanicFromSign(profile.get(), context, sign, on, rotation, true, (mechanic, failure) -> {
+            for (Location loc : locations) {
+                this.loadingMechanics.remove(BlockUtil.getVec(loc));
+            }
+
             if (mechanic == null) {
-                callback.accept(MechanicBuildResponse.NO_SUCH);
+                callback.accept(failure != null && isConflict(failure)
+                        ? MechanicBuildResponse.ALREADY_EXISTS
+                        : MechanicBuildResponse.ERROR);
                 return;
             }
 
@@ -461,15 +576,21 @@ public class MechanicManager implements Listener {
         });
     }
 
-    public void loadMechanic(Sign sign, Consumer<Boolean> callback) {
+    public void loadMechanic(Sign sign, Consumer<Throwable> callback) {
+        loadMechanic(sign, true, callback);
+    }
+
+    /** {@code checkClaim} must be false when the caller already reserved the blocks itself. */
+    private void loadMechanic(Sign sign, boolean checkClaim, Consumer<Throwable> callback) {
         try {
-            loadMechanic0(sign, callback);
+            loadMechanic0(sign, checkClaim, callback);
         } catch (Exception ex) {
             Bukkit.getLogger().log(Level.SEVERE, "Failed to load mechanic at " + sign.getBlock());
+            callback.accept(ex);
         }
     }
 
-    private void loadMechanic0(Sign sign, Consumer<Boolean> callback) {
+    private void loadMechanic0(Sign sign, boolean checkClaim, Consumer<Throwable> callback) {
         Optional<MechanicProfile<?>> profile = getProfileFrom(sign);
         Block on = getBlockOn(sign);
         if (on != null && profile.isPresent()) {
@@ -477,23 +598,21 @@ public class MechanicManager implements Listener {
 
             // check if there is already a mechanic at any of this mechanic's locations
             Building building = profile.get().getBuilding(Tag.WALL_SIGNS.isTagged(sign.getType()));
-            for (Location loc : Buildings.getLocations(building, on.getLocation(), face)) {
-                if (getMechanicAt(loc) != null) {
-                    callback.accept(true);
-                    return;
-                }
+            if (checkClaim && isClaimed(Buildings.getLocations(building, on.getLocation(), face), null)) {
+                callback.accept(null);
+                return;
             }
             Query.CheckedSupplier<MechanicStorageContext, StorageException> contextSupplier = () -> contextProvider.findAt(on.getLocation());
             // load the mechanic
-            loadMechanicFromSign(profile.get(), contextSupplier, sign, on, face, false, mechanic -> {
+            loadMechanicFromSign(profile.get(), contextSupplier, sign, on, face, false, (mechanic, failure) -> {
                 if (mechanic == null) {
-                    callback.accept(false);
+                    callback.accept(failure);
                     return;
                 }
 
                 // ensure only standing signs for buildings that allow it
                 if (Tag.STANDING_SIGNS.isTagged(sign.getType()) && mechanic.getBuilding().deniesStandingSign()) {
-                    callback.accept(false);
+                    callback.accept(new IllegalStateException("Building " + mechanic.getBuilding() + " does not allow standing signs"));
                     return;
                 }
 
@@ -502,22 +621,27 @@ public class MechanicManager implements Listener {
                 MechanicLoadEvent postEvent = new MechanicLoadEvent(mechanic);
                 Bukkit.getPluginManager().callEvent(postEvent);
 
-                callback.accept(true);
+                callback.accept(null);
             });
         } else {
-            callback.accept(false);
+            callback.accept(new IllegalStateException("No mechanic profile found for sign " + Types.LOCATION.convert(sign.getLocation())));
         }
     }
 
-    private void loadMechanicFromSign(MechanicProfile<?> profile, Query.CheckedSupplier<MechanicStorageContext, StorageException> contextSupplier, Sign sign, Block on, BlockFace rotation, boolean isBuild, Consumer<Mechanic<?>> callback) {
+    private void loadMechanicFromSign(MechanicProfile<?> profile, Query.CheckedSupplier<MechanicStorageContext, StorageException> contextSupplier, Sign sign, Block on, BlockFace rotation, boolean isBuild, BiConsumer<Mechanic<?>, Throwable> callback) {
         // load this mechanic
-        load(profile, contextSupplier, on.getLocation(), rotation, Tag.WALL_SIGNS.isTagged(sign.getType()), isBuild, mechanic -> {
+        load(profile, contextSupplier, on.getLocation(), rotation, Tag.WALL_SIGNS.isTagged(sign.getType()), isBuild, (mechanic, failure) -> {
+            if (mechanic == null) {
+                callback.accept(null, failure);
+                return;
+            }
+
             if (mechanic instanceof AccessibleMechanic) {
                 sign.getSide(Side.FRONT).setLine(1, "Lvl " + mechanic.getLevel().lvl());
                 sign.update();
             }
 
-            callback.accept(mechanic);
+            callback.accept(mechanic, null);
         });
     }
 
