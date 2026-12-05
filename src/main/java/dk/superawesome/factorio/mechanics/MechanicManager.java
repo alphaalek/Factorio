@@ -110,8 +110,6 @@ public class MechanicManager implements Listener {
                     }
                 }
 
-                Routes.removeNearbyRoutes(state.getBlock());
-
                 // remove from loading mechanics
                 for (Location loc : locations) {
                     loadingMechanics.remove(BlockUtil.getVec(loc));
@@ -207,22 +205,27 @@ public class MechanicManager implements Listener {
                 Mechanic<?> mechanic = profile.getFactory().create(loc, rotation, contextSupplier.get(), hasWallSign, isBuild);
 
                 Bukkit.getScheduler().runTask(Factorio.get(), () -> {
-                    if (mechanic instanceof ThinkingMechanic tm) {
-                        this.thinkingMechanics.add(tm);
+                    Mechanic<?> completed = null;
+                    try {
+                        if (mechanic instanceof ThinkingMechanic tm) {
+                            this.thinkingMechanics.add(tm);
+                        }
+
+                        if (!claim(mechanic)) {
+                            // duplicate
+                            discardDuplicate(mechanic);
+                            callback.accept(null, new StorageConflictException(new SQLException("Blocks already claimed at " + Types.LOCATION.convert(loc))));
+                            return;
+                        }
+
+                        Bukkit.getPluginManager().registerEvents(mechanic, Factorio.get());
+
+                        completed = mechanic;
+                        callback.accept(mechanic, null);
+                    } finally {
+                        // always finish the batch, even if a load callback throws
+                        onLoadCompleted(completed);
                     }
-
-                    if (!claim(mechanic)) {
-                        // duplicate
-                        discardDuplicate(mechanic);
-                        callback.accept(null, new StorageConflictException(new SQLException("Blocks already claimed at " + Types.LOCATION.convert(loc))));
-                        onLoadCompleted(null);
-                        return;
-                    }
-
-                    Bukkit.getPluginManager().registerEvents(mechanic, Factorio.get());
-
-                    callback.accept(mechanic, null);
-                    onLoadCompleted(mechanic);
                 });
             } catch (Exception ex) {
                 Factorio.get().getLogger().log(Level.SEVERE, "Failed to load mechanic at " + Types.LOCATION.convert(loc), ex);
@@ -463,6 +466,9 @@ public class MechanicManager implements Listener {
             this.mechanics.put(BlockUtil.getVec(loc), mechanic);
         }
 
+        // drop routes cached at the destination while the mechanic was absent
+        Routes.removeNearbyRoutes(to.getBlock());
+
         // player stuff
         to.getWorld().playSound(to, Sound.BLOCK_ANVIL_PLACE, 0.375f, 1f);
         player.sendMessage("§eDu flyttede maskinen " + mechanic + " til " + Types.LOCATION.convert(to) + ".");
@@ -617,6 +623,10 @@ public class MechanicManager implements Listener {
                 }
 
                 mechanic.onBlocksLoaded(null);
+
+                // invalidate routes cached before this mechanic was registered, so the
+                // listeners below rebuild them including it
+                Routes.removeNearbyRoutes(on);
 
                 MechanicLoadEvent postEvent = new MechanicLoadEvent(mechanic);
                 Bukkit.getPluginManager().callEvent(postEvent);
