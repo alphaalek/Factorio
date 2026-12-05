@@ -7,6 +7,7 @@ import dk.superawesome.factorio.mechanics.AccessibleMechanic;
 import dk.superawesome.factorio.mechanics.Management;
 import dk.superawesome.factorio.mechanics.Mechanic;
 import dk.superawesome.factorio.util.helper.ItemBuilder;
+import dk.superawesome.factorio.util.WorldGuard;
 import org.bukkit.Bukkit;
 import org.bukkit.Material;
 import org.bukkit.OfflinePlayer;
@@ -209,7 +210,7 @@ public class Elements {
 
             Mechanic<?> mechanic = gui.getMechanic();
             // check if the player has access to remove this mechanic
-            if (!mechanic.getManagement().hasAccess(player, Management.DELETE)) {
+            if (!WorldGuard.canManage(player, mechanic, Management.DELETE)) {
                 player.sendMessage("§cDu har ikke adgang til at fjerne maskinen!");
                 player.playSound(player.getLocation(), Sound.ENTITY_VILLAGER_NO, 0.5f, 1f);
                 return;

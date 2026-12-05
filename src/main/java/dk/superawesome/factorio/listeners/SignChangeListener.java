@@ -4,6 +4,7 @@ import dk.superawesome.factorio.Factorio;
 import dk.superawesome.factorio.mechanics.*;
 import dk.superawesome.factorio.util.db.Types;
 import dk.superawesome.factorio.util.statics.BlockUtil;
+import dk.superawesome.factorio.util.WorldGuard;
 import org.bukkit.Bukkit;
 import org.bukkit.Material;
 import org.bukkit.Sound;
@@ -25,7 +26,7 @@ public class SignChangeListener implements Listener {
         Mechanic<?> partiallyAt = manager.getMechanicAt(event.getBlock().getLocation());
         if (partiallyAt != null) {
             // check access
-            if (!partiallyAt.getManagement().hasAccess(event.getPlayer(), Management.MODIFY_SIGN)) {
+            if (!WorldGuard.canManage(event.getPlayer(), partiallyAt, Management.MODIFY_SIGN)) {
                 event.getPlayer().sendMessage("§cDu har ikke adgang til at ændre på dette skilt!");
                 event.setCancelled(true);
                 return;

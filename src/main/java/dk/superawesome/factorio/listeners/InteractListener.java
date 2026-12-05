@@ -4,6 +4,7 @@ import dk.superawesome.factorio.Factorio;
 import dk.superawesome.factorio.building.Matcher;
 import dk.superawesome.factorio.mechanics.*;
 import dk.superawesome.factorio.util.TickValue;
+import dk.superawesome.factorio.util.WorldGuard;
 import org.bukkit.Bukkit;
 import org.bukkit.Material;
 import org.bukkit.Sound;
@@ -64,7 +65,7 @@ public class InteractListener implements Listener {
         }
     }
 
-    @EventHandler
+    @EventHandler(ignoreCancelled = true)
     public void onBreak(BlockBreakEvent event) {
         MechanicManager manager = Factorio.get().getMechanicManager(event.getBlock().getWorld());
         if (manager.getLoadingMechanic(event.getBlock().getLocation()) != null) {
@@ -80,8 +81,15 @@ public class InteractListener implements Listener {
                 moveMechanic(event.getPlayer(), mechanic);
             } else if (mechanic.getBuilding() instanceof Matcher) {
                 // check access
-                if (!mechanic.getManagement().hasAccess(event.getPlayer(), Management.DELETE)) {
+                if (!WorldGuard.canManage(event.getPlayer(), mechanic, Management.DELETE)) {
                     event.getPlayer().sendMessage("§cDu har ikke adgang til at fjerne maskinen (" + Bukkit.getOfflinePlayer(mechanic.getManagement().getOwner()).getName() + ")!");
+                    event.getPlayer().playSound(event.getPlayer().getLocation(), Sound.ENTITY_ZOMBIE_ATTACK_IRON_DOOR, 0.4f, 0.4f);
+                    event.setCancelled(true);
+                    return;
+                }
+
+                if (!mechanic.canBeDeleted()) {
+                    event.getPlayer().sendMessage("§cRyd maskinens inventar før du sletter den!");
                     event.getPlayer().playSound(event.getPlayer().getLocation(), Sound.ENTITY_ZOMBIE_ATTACK_IRON_DOOR, 0.4f, 0.4f);
                     event.setCancelled(true);
                     return;
@@ -90,6 +98,20 @@ public class InteractListener implements Listener {
                 Factorio.get().getMechanicManager(event.getBlock().getWorld()).removeMechanic(event.getPlayer(), mechanic);
             } else {
                 event.setCancelled(true);
+
+                if (!mechanic.getManagement().hasAccess(event.getPlayer(), Management.OPEN)
+                        && WorldGuard.canManage(event.getPlayer(), mechanic, Management.DELETE)) {
+                    if (!mechanic.canBeDeleted()) {
+                        event.getPlayer().sendMessage("§cRyd maskinens inventar før du sletter den!");
+                        event.getPlayer().playSound(event.getPlayer().getLocation(), Sound.ENTITY_ZOMBIE_ATTACK_IRON_DOOR, 0.4f, 0.4f);
+                        return;
+                    }
+
+                    event.setCancelled(false);
+                    Factorio.get().getMechanicManager(event.getBlock().getWorld()).removeMechanic(event.getPlayer(), mechanic);
+                    return;
+                }
+
                 interactMechanic(event.getPlayer(), mechanic);
             }
         }
@@ -110,7 +132,7 @@ public class InteractListener implements Listener {
         }
 
         // check if the player has access to move this mechanic
-        if (!mechanic.getManagement().hasAccess(player, Management.MOVE)) {
+        if (!WorldGuard.canManage(player, mechanic, Management.MOVE)) {
             // no access
             player.sendMessage("§cDu har ikke adgang til at rykke denne maskine! (" + Bukkit.getOfflinePlayer(mechanic.getManagement().getOwner()).getName() + ")");
             player.playSound(player.getLocation(), Sound.ENTITY_ZOMBIE_ATTACK_IRON_DOOR, 0.4f, 0.4f);
@@ -140,4 +162,6 @@ public class InteractListener implements Listener {
             }
         }
     }
+
+
 }
