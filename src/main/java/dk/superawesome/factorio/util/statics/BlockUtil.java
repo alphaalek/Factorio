@@ -61,7 +61,7 @@ public class BlockUtil {
     }
 
     public static BlockVector getVec(Location loc) {
-        return new BlockVector(loc.getBlockX(), loc.getBlockY(), loc.getBlockZ());
+        return new HashedBlockVector(loc.getBlockX(), loc.getBlockY(), loc.getBlockZ());
     }
 
     public static Location getRel(Location loc, Vector vec) {
