@@ -16,6 +16,7 @@ import dk.superawesome.factorio.util.WorldGuard;
 import dk.superawesome.factorio.util.db.Query;
 import dk.superawesome.factorio.util.db.Types;
 import dk.superawesome.factorio.util.statics.BlockUtil;
+import dk.superawesome.factorio.util.statics.HashedBlockVector;
 import org.bukkit.*;
 import org.bukkit.block.Block;
 import org.bukkit.block.BlockFace;
@@ -312,7 +313,7 @@ public class MechanicManager implements Listener {
     }
 
     public Mechanic<?> getMechanicAt(BlockVector vec) {
-        return mechanics.get(vec);
+        return mechanics.get(HashedBlockVector.of(vec));
     }
 
     @EventHandler

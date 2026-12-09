@@ -10,6 +10,7 @@ import dk.superawesome.factorio.mechanics.routes.events.pipe.PipePutEvent;
 import dk.superawesome.factorio.mechanics.transfer.TransferCollection;
 import dk.superawesome.factorio.util.Array;
 import dk.superawesome.factorio.util.statics.BlockUtil;
+import dk.superawesome.factorio.util.statics.HashedBlockVector;
 import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.Material;
@@ -66,12 +67,12 @@ public abstract class AbstractRoute<R extends AbstractRoute<R, O>, O> {
 
     public static <R extends AbstractRoute<R, ?>> R getCachedOriginRoute(World world, BlockVector vec) {
         return (R) cachedOriginRoutes.computeIfAbsent(world, d -> new HashMap<>())
-                .get(new BlockVector(vec.getBlockX(), vec.getBlockY(), vec.getBlockZ()));
+                .get(HashedBlockVector.of(vec));
     }
 
     public static List<AbstractRoute<?, ?>> getCachedRoutes(World world, BlockVector vec) {
         return cachedRoutes.computeIfAbsent(world, d -> new HashMap<>())
-                .getOrDefault(new BlockVector(vec.getBlockX(), vec.getBlockY(), vec.getBlockZ()), new ArrayList<>());
+                .getOrDefault(HashedBlockVector.of(vec), new ArrayList<>());
     }
 
     public static <R extends AbstractRoute<R, ?>> void addRouteToCache(AbstractRoute<?, ?> route) {
@@ -116,7 +117,7 @@ public abstract class AbstractRoute<R extends AbstractRoute<R, O>, O> {
     private final BlockVector start;
 
     public AbstractRoute(World world, BlockVector start) {
-        this.start = start;
+        this.start = HashedBlockVector.of(start);
         this.world = world;
     }
 
@@ -129,15 +130,16 @@ public abstract class AbstractRoute<R extends AbstractRoute<R, O>, O> {
     }
 
     public boolean hasVisited(BlockVector vec, BlockVector rel) {
-        return visited.containsKey(vec) && visited.get(vec).contains(rel);
+        List<BlockVector> rels = visited.get(HashedBlockVector.of(vec));
+        return rels != null && rels.contains(rel);
     }
 
     public void visit(BlockVector vec, BlockVector rel) {
-        visited.computeIfAbsent(vec, __ -> new ArrayList<>()).add(rel);
+        visited.computeIfAbsent(HashedBlockVector.of(vec), __ -> new ArrayList<>()).add(rel);
     }
 
     public void add(BlockVector vec) {
-        locations.add(vec);
+        locations.add(HashedBlockVector.of(vec));
     }
 
     public Collection<BlockVector> getLocations() {
@@ -150,7 +152,7 @@ public abstract class AbstractRoute<R extends AbstractRoute<R, O>, O> {
 
     public void addOutput(World world, BlockVector vec, BlockVector from, int context) {
         outputs.get(context, LinkedList::new).add(createOutputEntry(world, vec, from));
-        locations.add(vec);
+        locations.add(HashedBlockVector.of(vec));
     }
 
     public void addOutput(World world, BlockVector vec, BlockVector from) {
