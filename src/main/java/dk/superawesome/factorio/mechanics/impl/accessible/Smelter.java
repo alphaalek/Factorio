@@ -13,6 +13,7 @@ import org.bukkit.block.BlockFace;
 import org.bukkit.inventory.FurnaceRecipe;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.Recipe;
+import org.bukkit.inventory.RecipeChoice;
 import org.bukkit.util.BlockVector;
 
 import java.io.ByteArrayInputStream;
@@ -41,7 +42,11 @@ public class Smelter extends AbstractMechanic<Smelter> implements FuelMechanic, 
             new BlockVector(-1, 0, 0)
     );
 
-    private static final List<FurnaceRecipe> FURNACE_RECIPES = new ArrayList<>();
+    // FurnaceRecipe.getInputChoice() and getResult() return copies, so read them once up front
+    // instead of on every pipe put
+    private record SmeltRecipe(RecipeChoice input, ItemStack result) {}
+
+    private static final List<SmeltRecipe> FURNACE_RECIPES = new ArrayList<>();
 
     static {
         Iterator<Recipe> recipeIterator = Bukkit.recipeIterator();
@@ -49,9 +54,19 @@ public class Smelter extends AbstractMechanic<Smelter> implements FuelMechanic, 
             Recipe recipe = recipeIterator.next();
 
             if (recipe instanceof FurnaceRecipe furnaceRecipe) {
-                FURNACE_RECIPES.add(furnaceRecipe);
+                FURNACE_RECIPES.add(new SmeltRecipe(furnaceRecipe.getInputChoice(), furnaceRecipe.getResult()));
             }
         }
+    }
+
+    private static SmeltRecipe findRecipe(ItemStack stack) {
+        for (SmeltRecipe recipe : FURNACE_RECIPES) {
+            if (recipe.input().test(stack)) {
+                return recipe;
+            }
+        }
+
+        return null;
     }
 
     private final Storage ingredientStorage = getProfile().getStorageProvider().createStorage(this, SmelterGui.INGREDIENT_CONTEXT);
@@ -191,17 +206,13 @@ public class Smelter extends AbstractMechanic<Smelter> implements FuelMechanic, 
     }
 
     public static boolean canSmeltStatic(ItemStack stack) {
-        return FURNACE_RECIPES.stream().anyMatch(r -> r.getInputChoice().test(stack));
+        return findRecipe(stack) != null;
     }
 
     public boolean canSmelt(ItemStack stack) {
-        boolean can = FURNACE_RECIPES.stream().peek(r -> this.cachedSmeltResult = r.getResult()).anyMatch(r -> r.getInputChoice().test(stack));
-
-        if (!can) {
-            this.cachedSmeltResult = null;
-        }
-
-        return can;
+        SmeltRecipe recipe = findRecipe(stack);
+        this.cachedSmeltResult = recipe != null ? recipe.result().clone() : null;
+        return recipe != null;
     }
 
     @Override
